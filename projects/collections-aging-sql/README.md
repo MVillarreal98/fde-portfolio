@@ -32,12 +32,19 @@ and writes deterministic outputs.
   the **due date**. Dunning stages only escalate (pre_dunning → D3 → D15 →
   D35 → D60) and off-policy cash can never lower one. Duplicate candidates are
   pairs (same customer, same amount, ≤ 7 days apart) — a reviewer queue, not a
-  verdict. Before a single report is written, the runner checks two
-  identities: raw rows = valid + rejected per source, and invoiced cents =
-  applied + outstanding; if either fails the run stops (exit 1). The row
-  identity holds by construction of the staging and is kept as a regression
-  guard; the cents identity catches over-application. Neither checks the
-  payment side (see Known limitations).
+  verdict. A repeated `invoice_id` or `payment_id` is rejected after its
+  first occurrence, so a row exported twice cannot inflate the money. Before
+  a single report is written, the runner checks:
+  - **rows:** raw rows = valid + rejected, per source;
+  - **unique ids:** no `invoice_id` or `payment_id` repeats in the clean pool;
+  - **invoice cents:** invoiced = applied + outstanding;
+  - **payment cents:** paid = applied + unapplied surplus + orphan cash, so
+    every payment cent lands in exactly one bucket.
+
+  If any check fails, the run stops (exit 1). The row and id checks hold by
+  construction of the staging and are kept as regression guards; the invoice
+  identity catches over-application, and the payment identity catches a join
+  fan-out or cash that went nowhere.
 - **How it would be measured.** On real files, the measures would be: share of
   open invoices aged automatically, disputes avoided per period, dunning letters
   sent on the correct day, duplicate candidates confirmed over dismissed, and
@@ -52,8 +59,8 @@ and writes deterministic outputs.
 | `dunning_states.csv` | open invoice | `stage` (`pre_dunning`…`D60_collections`), `next_action_date` (empty after D60) |
 | `duplicate_payment_candidates.csv` | suspicious payment pair | `payment_id_a`/`_b`, `days_apart` |
 | `monthly_collections.csv` | month × method | gross / applied / unapplied cash, delta vs prior month, running total |
-| `findings.csv` | semantic problem | `orphan_payment` (unknown invoice), `overpayment` (cash above the invoice total) |
-| `rejected_rows.csv` | unusable input row | exact `reason` (`blank_amount`, `unparseable_amount`, `negative_amount`, `future_payment`, `due_before_issue`, …) |
+| `findings.csv` | semantic problem | `orphan_payment` (unknown invoice, or one rejected at staging), `overpayment` (cash above the invoice total) |
+| `rejected_rows.csv` | unusable input row | exact `reason` (`blank_amount`, `unparseable_amount`, `negative_amount`, `future_payment`, `due_before_issue`, `duplicate_invoice_id`, `duplicate_payment_id`, …) |
 | `collections_report.md` | — | integrity table, money identity, findings |
 
 The committed `sample_output/` is what `data/` produces; a golden test diffs
@@ -68,11 +75,13 @@ Everything is in
 [`src/aging_sql/sql/`](src/aging_sql/sql/), one file per artifact plus the
 staging pass:
 
-- `staging.sql` — reads both CSVs with `all_varchar`, casts with `TRY_CAST`,
-  and splits rejected rows by ordered `CASE` so the first problem wins. Sets
-  up `t_applied`, the FIFO application table (a running `SUM() OVER
-  (PARTITION BY invoice_id ORDER BY paid_date, payment_id)` against the
-  invoice total).
+- `staging.sql` — reads both CSVs with `all_varchar`, accepts an amount only
+  if it is an integer literal before casting it, and splits rejected rows by
+  ordered `CASE` so the first problem wins. A repeated id is rejected after
+  its first occurrence (file order). Sets up `t_applied`, the FIFO
+  application table: a running `SUM() OVER (PARTITION BY invoice_id ORDER BY
+  paid_date, line_no, payment_id)` against the invoice total, so same-day
+  payments apply in file order.
 - `aging_buckets.sql`, `dunning_states.sql` — each self-contained with its own
   balances CTE, as of a session variable (`SET VARIABLE as_of`), so a new
   reference date needs no data change.
@@ -104,11 +113,12 @@ ruff check . && ruff format --check . && mypy src
 ```
 
 Exit codes: `0` clean run · `2` findings with `--fail-on-findings` (for
-schedulers) · `1` unreadable inputs or a failed conservation check.
+schedulers) · `1` unreadable inputs or a failed conservation check · `4`
+an `--as-of` value that is not an ISO date (the pipeline never ran).
 
 ## How it is tested
 
-25 pytest tests:
+37 pytest tests:
 
 - **Golden tests** diff all seven sample-output files against a fresh run of
   the committed data, byte for byte.
@@ -122,6 +132,12 @@ schedulers) · `1` unreadable inputs or a failed conservation check.
   reason once, orphan payments excluded from aged money but reported as a
   finding, and `--as-of` moving rows between "future payment" and applied
   cash.
+- **Data-quality tests** cover repeated invoice and payment ids (the first
+  occurrence is kept), a malformed twin that must not count as a duplicate,
+  first-problem-wins on a row with several problems, header-only inputs,
+  amounts such as `1500.50`, `1e3` and `1_000` that must not round into the
+  aging, an orphan payment whose invoice was rejected at staging, and the
+  payment identity holding with both orphan and unapplied cash.
 - **CLI tests** check the exit-code contract and argument handling.
 - **Packaging tests** check the declared dependency set against the imports
   actually used, the console script, that the SQL files are declared as
@@ -141,18 +157,16 @@ schedulers) · `1` unreadable inputs or a failed conservation check.
   `1,500`, `1500.50`, `1e3` and `1_000` are all rejected with the raw text in
   `rejected_rows.csv`. A file with pesos instead of cents still looks valid
   (it *is* integers) - that is not detectable from the file alone.
-- Repeated `invoice_id` or `payment_id` values are not rejected. A payment
-  exported twice is applied twice (it can close an invoice that still owes
-  money and is not listed as a duplicate candidate); a repeated invoice is
-  aged twice or stops the run on the cents identity, depending on its
-  payments.
-- The runner has no payment-side identity (payments = applied + unapplied +
-  orphan cash); on the demo data it holds when checked by hand.
+- A repeated id keeps its **first** occurrence in file order. If the later
+  row is the corrected one (an amended invoice), the correction is the row
+  that gets rejected: it lands in `rejected_rows.csv` as
+  `duplicate_invoice_id`, and the outputs use the original row.
 - The month-over-month delta in `monthly_collections.csv` compares with the
   previous month that has data for that method, not the previous calendar
   month.
-- A payment to an invoice that was rejected in staging is reported as
-  `orphan_payment` (unknown invoice).
+- A payment to an invoice that was rejected in staging is still an
+  `orphan_payment`; its detail says `invoice_rejected_at_staging=` instead
+  of `unknown_invoice_id=`.
 - Payment plans, promises to pay and per-customer dunning overrides are out of
   scope.
 

@@ -11,6 +11,10 @@ customer claims that need a decision that follows policy, files that must
 match a rigid layout down to the character, and a collections sheet where
 every open invoice must age and escalate on schedule.
 
+A fifth entry is a **design case**, not a working project: the spec and the
+data model for a daily chargeback and settlement run, with tests of its
+PostgreSQL schema.
+
 > **Status, plainly.** These are portfolio demos. Every dataset in this
 > repository is synthetic and was written for the demos. No project has users
 > or a production deployment, and nothing here measures business impact. The
@@ -25,6 +29,8 @@ every open invoice must age and escalate on schedule.
 | **[LLM Support Desk](projects/llm-support-desk/)** | Python (stdlib) · Ollama `llama3.2:1b` · SQLite · Docker | Triages payment claims. A local LLM proposes a category and severity; deterministic rules decide the action and can only escalate. Every decision is stored in SQLite with the prompt hash, the model and the rules that fired. | 133 pytest tests with 99% line and branch coverage, including prompt-injection tests against a fake model that obeys the injection. Offline eval on 23 labeled synthetic tickets: category agreement 13/23 for `llama3.2:1b` and 21/23 for the keyword fallback; 9 of the 10 tickets that must reach a human were escalated on the LLM path. |
 | **[Document Layout Automator](projects/file-layout-automator/)** | C# · .NET 8 · WPF + console CLI | Turns CSV rows into fixed-width layout files. It rejects a value instead of truncating it, reports line, field and reason, and writes nothing while any row fails. The desktop app and the CLI share one runner. | 38 xunit tests, including golden tests that compare the committed `sample_output/` with the engine's output. `dotnet build -warnaserror` passes with 0 warnings. |
 | **[Collections Aging SQL](projects/collections-aging-sql/)** | DuckDB SQL · thin Python harness | Ages every open invoice from the policy due date, assigns one escalating dunning stage, applies cash FIFO so surplus is unapplied and cannot read as money owed, and lists duplicate-payment candidate pairs. Unusable rows land in `rejected_rows.csv` with a reason, and the run stops if invoiced ≠ applied + outstanding. | 37 pytest tests, including golden tests that diff all seven committed output files against a fresh run (LF everywhere: the report matches on Windows too). Amount text that is not an integer literal is rejected, duplicated invoice or payment ids are rejected after their first occurrence, and conservation holds three identities: rows, invoice cents and every payment cent landing in exactly one bucket. Ruff, mypy and an 85% branch-coverage gate pass; the installed CLI reproduces `sample_output/` byte for byte. |
+| **[Chargeback & Settlement Automation](projects/chargeback-settlement-design/)** (design case) | PostgreSQL · spec · Node test harness | A design, not a working system: the spec and the data model for a daily run that blocks chargebacks before it releases matching settlements, holds anything in doubt for a person and runs each action once through a unique action key. No application code. | 22 tests load the schema into an in-memory PostgreSQL (PGlite) and check its guarantees: a repeated action key is rejected, only rule N1 may release, the audit log rejects `UPDATE`, `DELETE` and `TRUNCATE`. Real concurrency and a PostgreSQL server are not tested. |
+
 ## Problem → root cause → solution → how it would be measured
 
 ### Reconciliation Engine
@@ -121,6 +127,27 @@ every open invoice must age and escalate on schedule.
   file arrival to a distributed call sheet. None of these has been measured,
   because there is no real data here.
 
+### Chargeback & Settlement Automation (design case)
+
+- **Problem.** Every morning an analyst downloads each bank's file from a
+  portal with no API, reconciles it by hand against the core ledger, releases
+  the settlements that match and blocks the balance of every merchant with a
+  chargeback. The volume no longer fits in the morning.
+- **Root causes it is built around.** Paying twice when a step is retried
+  after a crash, releasing money to a merchant with a chargeback reported by
+  another bank, a one-cent difference treated as a match, and no record of
+  who did what.
+- **Solution (designed, not built).** Six stages where only *execute* moves
+  money, so the first four can run as a simulation. Ten rules with
+  the precedence stop > block > hold > release. Blocks run before releases.
+  Every action has a unique key, and an action left "in progress" by a crash
+  is checked against the core ledger instead of being repeated. The folder
+  holds the spec, the data model and the PostgreSQL schema.
+- **How it would be measured.** In a parallel run next to the analyst: the
+  share of movements decided the same way, chargebacks blocked before the
+  deadline and releases repeated (must be zero). None has been measured,
+  because only the schema exists.
+
 ## SQL in this repository
 
 - **DuckDB** ([`projects/collections-aging-sql/src/aging_sql/sql/`](projects/collections-aging-sql/src/aging_sql/sql/)):
@@ -140,6 +167,11 @@ every open invoice must age and escalate on schedule.
   `duplicate_charge_candidates.sql` solves a gaps-and-islands problem with
   `lag()` and a running `sum()` window. `tests/test_parity.py` requires the SQL
   engine and the pandas engine to return the same findings.
+- **PostgreSQL** ([`chargeback-settlement-design/sql/schema.sql`](projects/chargeback-settlement-design/sql/schema.sql)):
+  a schema only. A `UNIQUE` action key, partial unique indexes (one valid
+  file per run), `CHECK` constraints that tie an outcome to its rule, an
+  `UPDATE ... RETURNING` that takes an action once, and a statement trigger
+  that makes the audit log append-only. Tested on PGlite, not on a server.
 - **SQLite** ([`llm-support-desk/src/support_desk/store.py`](projects/llm-support-desk/src/support_desk/store.py)):
   the `decisions` table (the decision log) and `METRICS_SQL`: escalation,
   override and fallback rates, latency per source, and rules fired, counted with
@@ -162,6 +194,8 @@ every open invoice must age and escalate on schedule.
   - file-layout-automator, on Windows: `dotnet build -warnaserror`,
     `dotnet test`, and a CLI smoke check (exit 0 on clean input; exit 1 and no
     file written on the planted bad rows).
+  - chargeback-settlement-design: `npm ci` and `npm test` on Node 22 (22
+    schema tests on PGlite; no database server).
 - **Docker** ([`.github/workflows/docker.yml`](.github/workflows/docker.yml))
   builds the support desk's `test` stage, so the suite runs inside the image.
   It then starts the runtime image without Ollama and waits for its healthcheck
@@ -209,6 +243,9 @@ on Windows. Run each block from the repository root; the subshells keep the
 
 # Collections Aging SQL
 (cd projects/collections-aging-sql && pip install -e ".[dev]" && pytest && python run_collections_aging.py)
+
+# Chargeback & Settlement Automation, design case (Node.js 20+; no database server)
+(cd projects/chargeback-settlement-design && npm install && npm test)
 ```
 
 You can review each project without building it. The reconciliation,
@@ -223,6 +260,7 @@ projects/reconciliation-engine/   Python · pandas · DuckDB SQL
 projects/llm-support-desk/        Python · Ollama · SQLite · Docker
 projects/file-layout-automator/   C# · .NET 8 · WPF + CLI
 projects/collections-aging-sql/   DuckDB SQL · thin Python harness
+projects/chargeback-settlement-design/  PostgreSQL schema · spec · Node tests (design case)
 docs/executive-summary.md         one-page summary (docs/build_summary.py generates the .txt and .html; the .pdf is printed from the .html)
 .github/workflows/                CI and Docker workflows
 ```

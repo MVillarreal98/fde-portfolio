@@ -126,6 +126,23 @@ jobs:
           echo "exit code: $code"
           test "$code" -eq 2
 
+  chargeback-settlement-design:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: projects/chargeback-settlement-design
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: projects/chargeback-settlement-design/package-lock.json
+      - name: Install (PGlite is the only dependency)
+        run: npm ci
+      - name: Schema tests on an in-memory PostgreSQL (no database server)
+        run: npm test
+
   file-layout-automator:
     runs-on: windows-latest   # the WPF app, the CLI and the tests target net8.0-windows
     defaults:

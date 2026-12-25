@@ -1,0 +1,13 @@
+{
+  "name": "chargeback-settlement-design",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Schema tests for the daily chargeback and settlement run design",
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "0.6.3"
+  }
+}
